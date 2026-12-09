@@ -5574,7 +5574,8 @@ impl World {
                 success,
                 expected,
             } => {
-                self.outfit.on_bake_result(cof_version, success, expected);
+                let now = self.received.unwrap_or_else(Instant::now);
+                self.outfit.on_bake_result(self.agent_id, cof_version, success, expected, now);
                 None
             }
             NetEvent::CofVersionIncremented(version) => {

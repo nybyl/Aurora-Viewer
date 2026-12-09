@@ -76,7 +76,9 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 /// can); the hover height's hold waits longer than this.
 #[cfg(test)]
 pub const SLOWEST_RESTORE_TESTED: Duration = Duration::from_secs(200);
-const BAKE_RETRIES: u32 = 3;
+/// BAKE_RETRY_MAX_COUNT (LLAppearanceMgr, llappearancemgr.cpp): retries of a
+/// bake the server refused for a stale COF version, after the first request.
+const BAKE_RETRY_MAX_COUNT: u32 = 5;
 /// Times the objects the region took off are asked for again.
 const REWEAR_ROUNDS: u32 = 3;
 
@@ -150,8 +152,14 @@ pub struct OutfitRestore {
     /// Late originals have their own attach confirmation and retry window.
     late_attachments: HashMap<Uuid, (Instant, bool)>,
     next_pending_poll: Option<Instant>,
+    /// The COF version last requested (LLVOAvatar::mLastUpdateRequestCOFVersion).
     bake_requested: Option<i32>,
+    /// Retries of the bake the server refused for a stale COF version in
+    /// this series (serverAppearanceUpdateCoro's retryCount), and when the
+    /// next one is due: the simulator is asked for the canonical COF and
+    /// the bake is tried again 2^n - 1 s later, only if the COF moved.
     bake_retries: u32,
+    bake_retry_due: Option<Instant>,
     /// Rebake: the COF version the server answered last, taken as received
     /// (syncCofVersionAndRefreshCoro slams mLastUpdateReceivedCOFVersion),
     /// and an IncrementCOFVersion request waiting for its answer.
@@ -208,6 +216,7 @@ impl Default for OutfitRestore {
             next_pending_poll: None,
             bake_requested: None,
             bake_retries: 0,
+            bake_retry_due: None,
             stepped_cof_version: -1,
             stepping: false,
             initial: None,
@@ -352,24 +361,53 @@ impl OutfitRestore {
     }
 
     pub fn needs_update(&self, now: Instant) -> bool {
-        !self.is_done() || !self.is_idle() && self.next_pending_poll.is_none_or(|due| now >= due)
+        !self.is_done()
+            || self.bake_retry_due.is_some_and(|due| now >= due)
+            || !self.is_idle() && self.next_pending_poll.is_none_or(|due| now >= due)
     }
 
     /// The server answered the bake request.
-    pub fn on_bake_result(&mut self, cof_version: i32, success: bool, expected: Option<i32>) {
+    ///
+    /// LLAppearanceMgr::serverAppearanceUpdateCoro (indra/newview/llappearancemgr.cpp,
+    /// Second Life viewer, the reference for the protocol): `expected` is
+    /// only logged, never adopted. The viewer's own Current Outfit version is
+    /// the one it may ask for, and a stale COF is not re-posted at once: the
+    /// simulator is asked to send the canonical COF (`sendAvatarTexturesRequest`)
+    /// and the bake is tried again 2^n - 1 s later (1, 3, 7, 15, 31 s, at
+    /// most BAKE_RETRY_MAX_COUNT times), once `retry_bake` has read the COF
+    /// again. A failure without `expected` is not retried.
+    pub fn on_bake_result(&mut self, agent: Uuid, cof_version: i32, success: bool, expected: Option<i32>, now: Instant) {
+        // the version that was posted is the last one requested, also for a
+        // request the outfit-change path sent directly
+        self.bake_requested = Some(self.bake_requested.unwrap_or(cof_version).max(cof_version));
         if success {
+            self.bake_retry_due = None;
+            self.bake_retries = 0;
             return;
         }
-        // stale COF version: ask again with the one the server expects
-        if let Some(v) = expected.filter(|v| *v != cof_version)
-            && self.bake_retries < BAKE_RETRIES
-        {
-            self.bake_retries += 1;
-            log::info!("outfit: server expects COF version {v}, asking again");
-            self.cof_version = v;
-            self.bake_requested = Some(v);
-            self.commands.push(NetCommand::RequestServerAppearance { cof_version: v });
+        let Some(expected) = expected else {
+            // serverAppearanceUpdateCoro: "No retry attempted."
+            self.bake_retry_due = None;
+            self.bake_retries = 0;
+            return;
+        };
+        log::warn!(
+            "outfit: the server expects COF version {expected}, the viewer's own is {}: asking the simulator for the canonical COF",
+            self.bake_requested.unwrap_or(-1)
+        );
+        // Force an update texture request for ourselves: the simulator sends
+        // the canonical COF back, which the inventory applies.
+        self.commands.push(NetCommand::AvatarTexturesRequest(agent));
+        self.bake_retries += 1;
+        if self.bake_retries > BAKE_RETRY_MAX_COUNT {
+            log::warn!("outfit: bake retry count exceeded");
+            self.bake_retry_due = None;
+            self.bake_retries = 0;
+            return;
         }
+        let wait = Duration::from_secs(2u64.pow(self.bake_retries) - 1);
+        log::info!("outfit: bake retry {} in {} s", self.bake_retries, wait.as_secs());
+        self.bake_retry_due = Some(now + wait);
     }
 
     /// A restore putting `objects` on, of which `worn` are worn (tests of
@@ -456,6 +494,7 @@ impl OutfitRestore {
         self.wear_known(&mut w, now);
         self.retry_unavailable_originals(&mut w);
         self.retry_late_attachments(&mut w, now);
+        self.retry_bake(&mut w, now);
         let restore_deadline = match self.stage {
             Stage::Settle => Some(self.ready_at.unwrap_or(now) + MAX_SETTLE),
             Stage::Attaching { since, .. } => Some(since + RETRY_AFTER),
@@ -922,12 +961,56 @@ impl OutfitRestore {
     }
 
     /// LLAppearanceMgr::requestServerAppearanceUpdate (skipped when the
-    /// server already sent an appearance for this COF version).
+    /// server already sent an appearance for this COF version). The Second
+    /// Life viewer also waits for its pending asset uploads
+    /// (`gAssetStorage->getNumPendingUploads()`); Aurora sends no upload
+    /// beside a server bake, which Second Life does itself, and its own
+    /// grids' local bakes never send this request.
     fn request_bake(&mut self, received: i32) {
         let received = received.max(self.stepped_cof_version);
         if self.cof_version < 0 || self.cof_version <= received || self.bake_requested.is_some_and(|v| v >= self.cof_version) {
             return;
         }
+        // A retry is waiting: serverAppearanceUpdateCoro holds the whole loop,
+        // and the retry asks the COF version the folder has when it runs.
+        if self.bake_retry_due.is_some() {
+            return;
+        }
+        self.bake_retries = 0;
+        self.bake_requested = Some(self.cof_version);
+        self.commands.push(NetCommand::RequestServerAppearance {
+            cof_version: self.cof_version,
+        });
+    }
+
+    /// serverAppearanceUpdateCoro's retry, once its 2^n - 1 s have passed: the
+    /// COF is read again from the inventory and the bake is asked again only
+    /// when it moved past `mLastUpdateRequestCOFVersion`, with the viewer's
+    /// own version (`getCOFVersion()`), never the server's `expected`.
+    fn retry_bake(&mut self, w: &mut OutfitInputs, now: Instant) {
+        let Some(due) = self.bake_retry_due else {
+            return;
+        };
+        if now < due || !w.ready {
+            return;
+        }
+        self.bake_retry_due = None;
+        self.follow_cof(w.inventory);
+        let received = w.received_cof_version.max(self.stepped_cof_version);
+        if self.cof_version < 0 || self.cof_version <= received {
+            self.bake_retries = 0;
+            return;
+        }
+        if self.bake_requested.is_some_and(|v| v >= self.cof_version) {
+            log::info!(
+                "outfit: bake retry {}: the COF version {} did not move, not asking again",
+                self.bake_retries,
+                self.cof_version
+            );
+            self.bake_retries = 0;
+            return;
+        }
+        log::info!("outfit: bake retry {} for COF version {}", self.bake_retries, self.cof_version);
         self.bake_requested = Some(self.cof_version);
         self.commands.push(NetCommand::RequestServerAppearance {
             cof_version: self.cof_version,
@@ -1633,6 +1716,124 @@ mod tests {
         r.commands.clear();
         r.on_cof_stepped(None, &mut inv, 9);
         assert!(matches!(&r.commands[..], [NetCommand::RequestServerAppearance { cof_version: 10 }]));
+    }
+
+    /// serverAppearanceUpdateCoro: the server's `expected` is not adopted (the
+    /// viewer's own COF may not have it), the simulator is asked for the
+    /// canonical COF, and the bake is not re-posted at once.
+    #[test]
+    fn a_stale_bake_is_not_reposted_at_once_nor_with_the_servers_version() {
+        let agent = Uuid::from_u128(1);
+        let mut inv = cof_inventory(10);
+        let mut r = OutfitRestore::finished();
+        let t0 = Instant::now();
+        r.rebake(&inv, false, 9);
+        assert!(matches!(&r.commands[..], [NetCommand::RequestServerAppearance { cof_version: 10 }]));
+        r.commands.clear();
+
+        r.on_bake_result(agent, 10, false, Some(12), t0);
+        assert_eq!(r.cof_version, 10, "the server's `expected` version is not adopted");
+        assert!(
+            matches!(&r.commands[..], [NetCommand::AvatarTexturesRequest(id)] if *id == agent),
+            "the simulator is asked for the canonical COF: {:?}",
+            r.commands
+        );
+        assert_eq!(r.bake_retry_due, Some(t0 + Duration::from_secs(1)));
+
+        // too early: nothing
+        r.commands.clear();
+        r.update(inputs(&mut inv, &[]), t0 + Duration::from_millis(999));
+        assert!(r.commands.is_empty());
+        // the COF did not move: the retry returns early, like the viewer
+        r.update(inputs(&mut inv, &[]), t0 + Duration::from_secs(1));
+        assert!(r.commands.is_empty(), "{:?}", r.commands);
+        assert!(r.bake_retry_due.is_none());
+    }
+
+    /// The retry asks the version the inventory has once the canonical COF
+    /// has come back, never the server's `expected`.
+    #[test]
+    fn a_stale_bake_is_retried_with_the_viewers_own_version_once_the_cof_moves() {
+        let agent = Uuid::from_u128(1);
+        let cof = Uuid::from_u128(11);
+        let mut inv = cof_inventory(10);
+        let mut r = OutfitRestore::finished();
+        let t0 = Instant::now();
+        r.rebake(&inv, false, 9);
+        r.commands.clear();
+        r.on_bake_result(agent, 10, false, Some(40), t0);
+        r.commands.clear();
+
+        // the simulator's canonical COF arrives, one version higher
+        inv.folders.get_mut(&cof).expect("COF").info.version = 11;
+        r.update(inputs(&mut inv, &[]), t0 + Duration::from_secs(1));
+        assert!(
+            matches!(&r.commands[..], [NetCommand::RequestServerAppearance { cof_version: 11 }]),
+            "{:?}",
+            r.commands
+        );
+    }
+
+    /// 2^n - 1 s apart (1, 3, 7, 15, 31), BAKE_RETRY_MAX_COUNT = 5 retries.
+    #[test]
+    fn a_stale_bake_is_retried_every_2n_minus_1_s_and_stops_after_five() {
+        let agent = Uuid::from_u128(1);
+        let cof = Uuid::from_u128(11);
+        let mut inv = cof_inventory(10);
+        let mut r = OutfitRestore::finished();
+        let t0 = Instant::now();
+        r.rebake(&inv, false, 9);
+        r.commands.clear();
+
+        let mut now = t0;
+        r.on_bake_result(agent, 10, false, Some(40), now);
+        let mut waits = Vec::new();
+        for retry in 1..=5u32 {
+            let due = r.bake_retry_due.expect("a retry is scheduled");
+            waits.push(due - now);
+            now = due;
+            // the canonical COF comes back one version higher and the retry
+            // posts the viewer's own version
+            inv.folders.get_mut(&cof).expect("COF").info.version = 10 + retry as i32;
+            r.commands.clear();
+            r.update(inputs(&mut inv, &[]), now);
+            assert!(
+                matches!(&r.commands[..], [NetCommand::RequestServerAppearance { cof_version }] if *cof_version == 10 + retry as i32),
+                "retry {retry}: {:?}",
+                r.commands
+            );
+            r.commands.clear();
+            // that one is refused for the same reason
+            r.on_bake_result(agent, 10 + retry as i32, false, Some(40), now);
+        }
+        assert_eq!(
+            waits,
+            [1u64, 3, 7, 15, 31].map(Duration::from_secs).to_vec(),
+            "BAKE_RETRY_TIMEOUT 2, 2^n - 1 s"
+        );
+        assert!(r.bake_retry_due.is_none(), "the sixth failure gives up");
+        assert!(
+            matches!(&r.commands[..], [NetCommand::AvatarTexturesRequest(id)] if *id == agent),
+            "the last failure still asks for the canonical COF, then gives up: {:?}",
+            r.commands
+        );
+    }
+
+    #[test]
+    fn a_bake_failure_without_the_servers_expected_version_is_not_retried() {
+        let mut r = OutfitRestore::finished();
+        r.on_bake_result(Uuid::from_u128(1), 10, false, None, Instant::now());
+        assert!(r.commands.is_empty(), "{:?}", r.commands);
+        assert!(r.bake_retry_due.is_none());
+    }
+
+    #[test]
+    fn a_pending_bake_retry_wakes_the_outfit_update() {
+        let mut r = OutfitRestore::finished();
+        let t0 = Instant::now();
+        r.bake_retry_due = Some(t0 + Duration::from_secs(3));
+        assert!(!r.needs_update(t0 + Duration::from_secs(2)));
+        assert!(r.needs_update(t0 + Duration::from_secs(3)));
     }
 
     fn add_folder(inv: &mut Inventory, n: u128, parent: u128, name: &str, kind: i32, library: bool) {

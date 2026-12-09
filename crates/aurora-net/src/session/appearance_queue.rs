@@ -33,8 +33,9 @@ pub(super) struct Request {
 pub(super) struct AppearanceQueue {
     in_flight: bool,
     wanted: Option<Request>,
-    /// The version last sent, forgotten on a failure: the server's `expected`
-    /// can ask for a lower one, and a failed version can be asked again.
+    /// The version last sent (mLastUpdateRequestCOFVersion): it stays after a
+    /// failure too, so a version is asked again only once the COF moved past
+    /// it (serverAppearanceUpdateCoro's `lastReq >= cofVersion`).
     last_sent: Option<i32>,
 }
 
@@ -61,10 +62,7 @@ impl AppearanceQueue {
     }
 
     /// The running request ended: the held one to send next, if any.
-    fn finished(&mut self, success: bool) -> Option<Request> {
-        if !success {
-            self.last_sent = None;
-        }
+    fn finished(&mut self) -> Option<Request> {
         let next = self.wanted.take().filter(|held| !self.already_sent(held.cof_version));
         self.in_flight = next.is_some();
         if let Some(next) = &next {
@@ -75,7 +73,7 @@ impl AppearanceQueue {
 }
 
 /// Send `first`, then what was held meanwhile, one after the other. `post`
-/// answers whether the request succeeded.
+/// sends one request and answers whether it succeeded.
 pub(super) async fn drain<F, Fut>(queue: &Mutex<AppearanceQueue>, first: Request, mut post: F)
 where
     F: FnMut(Request) -> Fut,
@@ -83,8 +81,8 @@ where
 {
     let mut next = Some(first);
     while let Some(request) = next {
-        let success = post(request).await;
-        next = queue.lock().finished(success);
+        let _ = post(request).await;
+        next = queue.lock().finished();
     }
 }
 
@@ -108,8 +106,8 @@ mod tests {
         for version in [11, 13, 12] {
             assert_eq!(queue.request(asked(version)), None, "held while one is running");
         }
-        assert_eq!(queue.finished(true), Some(asked(13)), "the newest, with its own region");
-        assert_eq!(queue.finished(true), None);
+        assert_eq!(queue.finished(), Some(asked(13)), "the newest, with its own region");
+        assert_eq!(queue.finished(), None);
         assert_eq!(queue.request(asked(14)), Some(asked(14)), "free again");
     }
 
@@ -118,21 +116,24 @@ mod tests {
         let mut queue = AppearanceQueue::default();
         assert!(queue.request(asked(10)).is_some());
         assert_eq!(queue.request(asked(10)), None);
-        assert_eq!(queue.finished(true), None);
+        assert_eq!(queue.finished(), None);
         assert_eq!(queue.request(asked(10)), None, "the same version");
         assert_eq!(queue.request(asked(9)), None, "an older one");
     }
 
-    /// The server's `expected` retry can be lower than what was sent.
+    /// mLastUpdateRequestCOFVersion stays after a failure too: the server's
+    /// lower `expected` is not adopted, the same version is not sent again,
+    /// and only a newer one goes out.
     #[test]
-    fn a_failure_lets_a_version_be_asked_again() {
+    fn a_version_last_sent_stays_after_a_failure() {
         let mut queue = AppearanceQueue::default();
-        assert!(queue.request(asked(10)).is_some());
-        assert_eq!(queue.finished(false), None);
-        assert_eq!(queue.request(asked(9)), Some(asked(9)));
-        assert_eq!(queue.request(asked(10)), None, "running");
-        assert_eq!(queue.finished(false), Some(asked(10)), "held through a failure");
-        assert_eq!(queue.finished(true), None);
+        assert_eq!(queue.request(asked(10)), Some(asked(10)));
+        assert_eq!(queue.finished(), None);
+        assert_eq!(queue.request(asked(9)), None, "not the server's `expected`");
+        assert_eq!(queue.request(asked(10)), None, "the same version");
+        assert_eq!(queue.request(asked(11)), Some(asked(11)), "the COF moved");
+        assert_eq!(queue.finished(), None);
+        assert_eq!(queue.request(asked(12)), Some(asked(12)));
     }
 
     #[tokio::test]
