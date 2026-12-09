@@ -30,10 +30,10 @@ impl Session<'_> {
             );
             return;
         };
-        let http = self.sh.caps_http.clone();
+        let assets = self.sh.viewer_assets.clone();
         let events = self.sh.events.clone();
         tokio::spawn(async move {
-            let result = match crate::inventory::operations::preview_retried(&http, &cap, "gesture_id", asset).await {
+            let result = match assets.preview(&cap, "gesture_id", asset).await {
                 Ok(data) => tokio::task::spawn_blocking(move || {
                     aurora_assets::gesture::Gesture::decode(&data).map_err(|error| {
                         log::warn!("gesture asset {asset}: {error}");

@@ -306,6 +306,7 @@ mod tests {
             http: crate::test_http_client(),
             login_http: crate::test_http_client(),
             caps_http: crate::test_http_client(),
+            viewer_assets: crate::inventory::operations::ViewerAssets::new(crate::test_http_client()),
             events: crate::EventSender(events),
             controls: Arc::new(Mutex::new(AgentControls::default())),
             stats: Arc::new(NetStats::default()),

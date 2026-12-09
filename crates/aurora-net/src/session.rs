@@ -318,6 +318,8 @@ pub(crate) struct Shared {
     /// `http` with the login's own HTTP redirects (`login::redirect_policy`).
     pub login_http: reqwest::Client,
     pub caps_http: reqwest::Client,
+    /// ViewerAsset GETs, under the Second Life viewer's 40-request cap.
+    pub viewer_assets: crate::inventory::operations::ViewerAssets,
     pub events: crate::EventSender,
     pub controls: Arc<Mutex<AgentControls>>,
     pub stats: Arc<NetStats>,
@@ -2967,12 +2969,14 @@ impl Session<'_> {
             } => self.land_tool_preflight(helper, billable_area, currency_buy),
             NetCommand::LandToolBuy { helper, request } => self.land_tool_buy(helper, request),
             NetCommand::FetchInventoryThumbnail { request, asset, resize } => {
+                // Whole file decoded for the interface, where the Second
+                // Life viewer ranges it through lltexturefetch (#5961).
                 let cap = self.main_cap("ViewerAsset");
-                let http = self.sh.caps_http.clone();
+                let assets = self.sh.viewer_assets.clone();
                 let events = self.sh.events.clone();
                 tokio::spawn(async move {
                     let result = if let Some(cap) = cap {
-                        crate::inventory::operations::preview(&http, &cap, "texture_id", asset).await
+                        assets.preview(&cap, "texture_id", asset).await
                     } else {
                         Err(aurora_i18n::tr!("session-this-region-does-not-support-uploading-this-image").into())
                     };
@@ -3061,7 +3065,7 @@ impl Session<'_> {
                     );
                     return;
                 };
-                let http = self.sh.caps_http.clone();
+                let assets = self.sh.viewer_assets.clone();
                 let events = self.sh.events.clone();
                 tokio::spawn(async move {
                     let kind = match it.asset_type {
@@ -3072,7 +3076,7 @@ impl Session<'_> {
                         57 => "material_id",
                         _ => "",
                     };
-                    let result = crate::inventory::operations::preview(&http, &cap, kind, it.asset_id).await;
+                    let result = assets.preview(&cap, kind, it.asset_id).await;
                     let _ = events.send(NetEvent::InventoryPreview {
                         item: it.id,
                         asset: it.asset_id,
@@ -7698,6 +7702,7 @@ mod event_queue_tests {
             http: crate::test_http_client(),
             login_http: crate::test_http_client(),
             caps_http: crate::test_http_client(),
+            viewer_assets: crate::inventory::operations::ViewerAssets::new(crate::test_http_client()),
             events,
             controls: Arc::new(Mutex::new(AgentControls::default())),
             stats: Arc::new(NetStats::default()),
@@ -8386,6 +8391,7 @@ mod script_dialog_tests {
             http: crate::test_http_client(),
             login_http: crate::test_http_client(),
             caps_http: crate::test_http_client(),
+            viewer_assets: crate::inventory::operations::ViewerAssets::new(crate::test_http_client()),
             events: crate::EventSender(events),
             controls: Arc::new(Mutex::new(AgentControls::default())),
             stats: Arc::new(NetStats::default()),

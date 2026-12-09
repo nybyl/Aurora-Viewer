@@ -344,6 +344,7 @@ mod tests {
         let sh = Shared {
             http: http.clone(),
             login_http: http.clone(),
+            viewer_assets: crate::inventory::operations::ViewerAssets::new(http.clone()),
             caps_http: http,
             events: crate::EventSender(events),
             controls: Arc::new(Mutex::new(AgentControls::default())),

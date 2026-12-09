@@ -253,12 +253,9 @@ impl NetClient {
         let viewer_stats = Arc::new(Mutex::new(viewer_stats::ViewerSide::default()));
         let viewer_stats_posts = Arc::new(viewer_stats::PostsInFlight::default());
         let seen_avatars = Arc::new(Mutex::new(Vec::new()));
-        // Asset GETs (ViewerAsset, bake service): same trust as the caps,
-        // but like Firestorm's llcorehttp GET (curl without
-        // CURLOPT_ENCODING): no Accept-Encoding and no transparent
-        // decoding, a 30 s connect timeout and up to 10 redirects. Some
-        // assets are served with an odd Content-Encoding that must not
-        // make the fetch fail.
+        // Asset GETs (textures, meshes, bakes): same trust as the caps, 30 s
+        // connect timeout and up to 10 redirects. Nothing is decoded here:
+        // the ranged fetcher needs the bytes as sent.
         let (fetch_slots, idle_per_host) = asset_limits(asset_connections, fetch_slots_override());
         match fetch_slots {
             None => log::info!("asset fetch: adaptive (24 to {} requests at once)", fetch_pace::MAX),
@@ -274,6 +271,18 @@ impl NetClient {
                 .tls_backend_preconfigured(asset_tls)
         })
         .map_err(|e| NetError::Http(e.to_string()))?;
+        // ViewerAsset GETs, as llcorehttp sends them: encodings accepted and
+        // decoded (CURLOPT_ENCODING ""), so this client keeps gzip on.
+        let viewer_asset_tls = simulator_tls()?;
+        let viewer_asset_http = aurora_proxy::http_client(|b| {
+            b.user_agent(aurora_version::user_agent())
+                .pool_max_idle_per_host(idle_per_host)
+                .connect_timeout(std::time::Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::limited(10))
+                .tls_backend_preconfigured(viewer_asset_tls)
+        })
+        .map_err(|e| NetError::Http(e.to_string()))?;
+        let viewer_assets = crate::inventory::operations::ViewerAssets::new(viewer_asset_http);
         let (fetcher, fetch_results) = Fetcher::paced(rt.handle(), asset_http, fetch_slots, stats.clone());
 
         let shared_caps_http = caps_http.clone();
@@ -281,6 +290,7 @@ impl NetClient {
             http,
             login_http,
             caps_http,
+            viewer_assets,
             events: EventSender(ev_tx),
             controls: controls.clone(),
             stats: stats.clone(),

@@ -17,6 +17,12 @@
 //   llappearance/llwearabletype.cpp, llappearance/llwearabletype.h
 //     Copyright (C) 2010-2026, Linden Research, Inc.
 //     originally LGPL 2.1 only
+//   [Second Life viewer] llcorehttp/_httpinternal.h
+//     Copyright (C) 2012-2013, Linden Research, Inc.
+//     originally LGPL 2.1 only
+//   [Second Life viewer] newview/llappcorehttp.cpp
+//     Copyright (C) 2012-2014, Linden Research, Inc.
+//     originally LGPL 2.1 only
 // Firestorm's changes to these sources: Copyright (C) The Phoenix Firestorm
 // Project, Inc. Translated to Rust and modified by the Aurora Viewer
 // contributors from October 2026 on (dates in the Git history). LGPL 2.1 code
@@ -32,6 +38,8 @@
 use super::{FolderContents, InvItem};
 use aurora_llsd::{Llsd, llsd_map};
 use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -1032,47 +1040,128 @@ pub(crate) fn checksum_in_folder(it: &InvItem, folder: Uuid) -> u32 {
     .fold(0u32, u32::wrapping_add)
 }
 
-pub async fn preview(http: &reqwest::Client, cap: &str, kind: &str, asset: Uuid) -> Result<Vec<u8>, String> {
-    preview_attempt(http, cap, kind, asset).await.map_err(|failure| failure.message)
-}
+/// 40 ViewerAsset GETs at once, the AP_TEXTURE default: 8 connections,
+/// pipelining depth 5 (indra/newview/llappcorehttp.cpp).
+pub(crate) const IN_FLIGHT: usize = 40;
 
-/// [`preview`] with the retries of the Legacy Viewer's asset requests
-/// (LLViewerAssetStorage over llcorehttp: HttpPolicy::stageAfterCompletion
-/// retries an HttpStatus::isRetryable failure 5 times, 1 s doubling
-/// backoff). A gesture loaded at login gave up at its first timeout or 503
-/// and stayed inactive for the session (#4178).
-pub async fn preview_retried(http: &reqwest::Client, cap: &str, kind: &str, asset: Uuid) -> Result<Vec<u8>, String> {
-    preview_with_retries(http, cap, kind, asset, crate::fetch::RetryPolicy::FIRESTORM).await
-}
-
-async fn preview_with_retries(
-    http: &reqwest::Client,
-    cap: &str,
-    kind: &str,
-    asset: Uuid,
-    policy: crate::fetch::RetryPolicy,
-) -> Result<Vec<u8>, String> {
-    let mut retry = 0;
-    loop {
-        match preview_attempt(http, cap, kind, asset).await {
-            Ok(bytes) => return Ok(bytes),
-            Err(failure) if failure.retryable && retry < policy.retries => {
-                log::debug!(
-                    "asset {asset} ({kind}): {}, retry {} of {}",
-                    failure.message,
-                    retry + 1,
-                    policy.retries
-                );
-                tokio::time::sleep(policy.delay(retry, failure.retry_after)).await;
-                retry += 1;
-            }
-            Err(failure) => return Err(failure.message),
-        }
+/// `cap + "/?" + kind + "=" + uuid`, as LLViewerAssetStorage::getAssetURL
+/// (indra/newview/llviewerassetstorage.cpp). A base with a query or a
+/// trailing slash is kept valid, where the reference would just concatenate.
+pub fn asset_url(base: &str, kind: &str, id: &Uuid) -> String {
+    if base.contains('?') {
+        format!("{base}&{kind}={id}")
+    } else if base.ends_with('/') {
+        format!("{base}?{kind}={id}")
+    } else {
+        format!("{base}/?{kind}={id}")
     }
 }
 
-/// A failed attempt of [`preview`], and whether llcorehttp would try it
-/// again (HttpStatus::isRetryable).
+/// ViewerAsset GETs (gestures, inventory thumbnails, previews): the asset
+/// client, encodings accepted and decoded as llcorehttp does, one cap.
+#[derive(Clone)]
+pub(crate) struct ViewerAssets {
+    http: reqwest::Client,
+    slots: Arc<Semaphore>,
+}
+
+impl ViewerAssets {
+    pub(crate) fn new(http: reqwest::Client) -> Self {
+        Self::with_in_flight(http, IN_FLIGHT)
+    }
+
+    fn with_in_flight(http: reqwest::Client, in_flight: usize) -> Self {
+        Self {
+            http,
+            slots: Arc::new(Semaphore::new(in_flight)),
+        }
+    }
+
+    /// With llcorehttp's 5 retries: a gesture that timed out once at login
+    /// stayed inactive (#4178).
+    pub(crate) async fn preview(&self, cap: &str, kind: &str, asset: Uuid) -> Result<Vec<u8>, String> {
+        self.with_retries(cap, kind, asset, crate::fetch::RetryPolicy::FIRESTORM).await
+    }
+
+    async fn with_retries(&self, cap: &str, kind: &str, asset: Uuid, policy: crate::fetch::RetryPolicy) -> Result<Vec<u8>, String> {
+        let mut retry = 0;
+        loop {
+            match self.attempt(cap, kind, asset).await {
+                Ok(bytes) => return Ok(bytes),
+                Err(failure) if failure.retryable && retry < policy.retries => {
+                    log::debug!(
+                        "asset {asset} ({kind}): {}, retry {} of {}",
+                        failure.message,
+                        retry + 1,
+                        policy.retries
+                    );
+                    tokio::time::sleep(policy.delay(retry, failure.retry_after)).await;
+                    retry += 1;
+                }
+                Err(failure) => return Err(failure.message),
+            }
+        }
+    }
+
+    async fn attempt(&self, cap: &str, kind: &str, asset: Uuid) -> Result<Vec<u8>, PreviewFailure> {
+        if kind.is_empty() || asset.is_nil() {
+            return Err(PreviewFailure::new(
+                aurora_i18n::tr!("inventory-operations-this-item-has-no-viewable-contents"),
+                false,
+            ));
+        }
+        // Held until the body is read; a retry waits without a slot.
+        let Ok(_slot) = self.slots.acquire().await else {
+            return Err(PreviewFailure::new(
+                aurora_i18n::tr!("inventory-operations-could-not-load-contents"),
+                false,
+            ));
+        };
+        let mut response = self
+            .http
+            .get(asset_url(cap, kind, &asset))
+            .timeout(std::time::Duration::from_secs(30))
+            .send()
+            .await
+            .map_err(|e| {
+                PreviewFailure::new(
+                    aurora_i18n::tr!("inventory-operations-could-not-load-contents"),
+                    crate::fetch::transport_retryable(&e),
+                )
+            })?;
+        let status = response.status().as_u16();
+        if !response.status().is_success() {
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse().ok());
+            return Err(PreviewFailure {
+                message: aurora_i18n::tr!("inventory-operations-contents-unavailable-http", value0 = format!("{status}")),
+                retryable: crate::fetch::status_retryable(status),
+                retry_after,
+            });
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| PreviewFailure::new(aurora_i18n::tr!("inventory-operations-read-interrupted"), true))?
+        {
+            if bytes.len() + chunk.len() > 4 * 1024 * 1024 {
+                return Err(PreviewFailure::new(
+                    aurora_i18n::tr!("inventory-operations-the-contents-exceed-the-maximum-preview-size"),
+                    false,
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+}
+
+/// A failed attempt of a ViewerAsset GET, and whether llcorehttp would try
+/// it again (HttpStatus::isRetryable).
 struct PreviewFailure {
     message: String,
     retryable: bool,
@@ -1087,55 +1176,6 @@ impl PreviewFailure {
             retry_after: None,
         }
     }
-}
-
-async fn preview_attempt(http: &reqwest::Client, cap: &str, kind: &str, asset: Uuid) -> Result<Vec<u8>, PreviewFailure> {
-    if kind.is_empty() || asset.is_nil() {
-        return Err(PreviewFailure::new(
-            aurora_i18n::tr!("inventory-operations-this-item-has-no-viewable-contents"),
-            false,
-        ));
-    }
-    let url = format!("{cap}{}{kind}={asset}", if cap.contains('?') { "&" } else { "?" });
-    let mut response = http
-        .get(url)
-        .timeout(std::time::Duration::from_secs(30))
-        .send()
-        .await
-        .map_err(|e| {
-            PreviewFailure::new(
-                aurora_i18n::tr!("inventory-operations-could-not-load-contents"),
-                crate::fetch::transport_retryable(&e),
-            )
-        })?;
-    let status = response.status().as_u16();
-    if !response.status().is_success() {
-        let retry_after = response
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse().ok());
-        return Err(PreviewFailure {
-            message: aurora_i18n::tr!("inventory-operations-contents-unavailable-http", value0 = format!("{status}")),
-            retryable: crate::fetch::status_retryable(status),
-            retry_after,
-        });
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| PreviewFailure::new(aurora_i18n::tr!("inventory-operations-read-interrupted"), true))?
-    {
-        if bytes.len() + chunk.len() > 4 * 1024 * 1024 {
-            return Err(PreviewFailure::new(
-                aurora_i18n::tr!("inventory-operations-the-contents-exceed-the-maximum-preview-size"),
-                false,
-            ));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
 }
 
 /// The first POST of a content save: a script names its compile target.
@@ -2501,12 +2541,10 @@ mod tests {
         backoff_max: std::time::Duration::from_millis(5),
     };
 
-    /// #4178: a gesture asset that answers 503 or 500 at first loads once
-    /// the server answers, as llcorehttp retries it; a 404 is not retried,
-    /// and a server still failing after the 5 retries gives up.
+    /// #4178: a 503 or 500 is retried (5 times), a 404 is not.
     #[tokio::test]
-    async fn asset_previews_retry_like_the_legacy_viewer() {
-        let http = crate::test_http_client();
+    async fn asset_previews_retry_like_the_second_life_viewer() {
+        let assets = ViewerAssets::new(crate::test_http_client());
         let (url, task) = status_server(vec![
             ("503 Service Unavailable", b""),
             ("500 Internal Server Error", b""),
@@ -2514,19 +2552,101 @@ mod tests {
         ])
         .await;
         assert_eq!(
-            preview_with_retries(&http, &url, "gesture_id", id(1), FAST).await.as_deref(),
+            assets.with_retries(&url, "gesture_id", id(1), FAST).await.as_deref(),
             Ok(&b"gesture"[..])
         );
         assert_eq!(task.await.expect("server"), 3);
 
         let (url, task) = status_server(vec![("404 Not Found", b""), ("200 OK", b"gesture")]).await;
-        assert!(preview_with_retries(&http, &url, "gesture_id", id(1), FAST).await.is_err());
-        drop(http);
-        let http = crate::test_http_client();
+        assert!(assets.with_retries(&url, "gesture_id", id(1), FAST).await.is_err());
+        drop(assets);
         let (more, more_task) = status_server(vec![("503 Service Unavailable", b""); 7]).await;
-        assert!(preview_with_retries(&http, &more, "gesture_id", id(1), FAST).await.is_err());
+        let assets = ViewerAssets::new(crate::test_http_client());
+        assert!(assets.with_retries(&more, "gesture_id", id(1), FAST).await.is_err());
         assert_eq!(more_task.await.expect("server"), 6, "the first attempt and 5 retries");
         assert_eq!(task.await.expect("server"), 1, "a missing asset is asked once");
+    }
+
+    #[test]
+    fn the_viewer_asset_cap_is_the_ap_texture_default() {
+        // 8 connections with a pipelining depth of 5 (llappcorehttp.cpp).
+        assert_eq!(IN_FLIGHT, 8 * 5);
+    }
+
+    #[test]
+    fn viewer_asset_urls_follow_the_second_life_viewer() {
+        let asset = id(0x1234);
+        assert_eq!(
+            asset_url("https://h:1/cap", "gesture_id", &asset),
+            format!("https://h:1/cap/?gesture_id={asset}")
+        );
+        assert_eq!(
+            asset_url("https://h:1/cap/", "texture_id", &asset),
+            format!("https://h:1/cap/?texture_id={asset}")
+        );
+        assert_eq!(
+            asset_url("https://h:1/cap?x=1", "sound_id", &asset),
+            format!("https://h:1/cap?x=1&sound_id={asset}")
+        );
+    }
+
+    /// A loopback server that holds each request 200 ms, with the most held
+    /// at once.
+    async fn slow_server() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("test server");
+        let url = format!("http://{}/cap", listener.local_addr().expect("address"));
+        let held = std::sync::Arc::new(AtomicUsize::new(0));
+        let most = std::sync::Arc::new(AtomicUsize::new(0));
+        let (now, max) = (held.clone(), most.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let (now, max) = (now.clone(), max.clone());
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buffer = [0u8; 1024];
+                    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        match socket.read(&mut buffer).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => request.extend_from_slice(&buffer[..n]),
+                        }
+                    }
+                    max.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    now.fetch_sub(1, Ordering::SeqCst);
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\nraw")
+                        .await;
+                    crate::test_http::finish(socket);
+                });
+            }
+        });
+        (url, most)
+    }
+
+    /// Gestures, thumbnails and previews share the one AP_TEXTURE cap.
+    #[tokio::test]
+    async fn viewer_asset_gets_stay_under_the_cap() {
+        let (url, most) = slow_server().await;
+        let assets = ViewerAssets::with_in_flight(crate::test_http_client(), 2);
+        let mut tasks = Vec::new();
+        for n in 1..=4u128 {
+            let assets = assets.clone();
+            let url = url.clone();
+            tasks.push(tokio::spawn(async move { assets.preview(&url, "gesture_id", id(n)).await }));
+        }
+        for task in tasks {
+            assert_eq!(task.await.expect("task").as_deref(), Ok(&b"raw"[..]));
+        }
+        assert_eq!(
+            most.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the two others waited for a slot"
+        );
     }
 }
 

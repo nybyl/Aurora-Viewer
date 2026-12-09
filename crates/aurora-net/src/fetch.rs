@@ -1176,7 +1176,7 @@ mod tests {
 
     #[tokio::test]
     async fn content_encoding_is_not_decoded() {
-        // raw J2C announced as gzip: Firestorm uses the bytes as they are
+        // raw J2C announced as gzip: the fetcher hands the bytes over as sent
         let body = b"\xff\x4f\xff\x51raw-j2c".to_vec();
         let (base, server) = serve(vec![response(
             "206 Partial Content",

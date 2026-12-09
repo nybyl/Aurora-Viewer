@@ -56,15 +56,9 @@ use uuid::Uuid;
 
 pub const FETCH_KIND_TEXTURE: u64 = 1 << 60;
 
-/// ViewerAsset URL as built by LL: `cap + "/?<kind>=<uuid>"`.
+/// LLViewerAssetStorage::getAssetURL's URL, the one rule for ViewerAsset GETs.
 pub fn asset_url(base: &str, kind: &str, id: &Uuid) -> String {
-    if base.contains('?') {
-        format!("{base}&{kind}={id}")
-    } else if base.ends_with('/') {
-        format!("{base}?{kind}={id}")
-    } else {
-        format!("{base}/?{kind}={id}")
-    }
+    aurora_net::inventory::operations::asset_url(base, kind, id)
 }
 /// First request of a texture whose size on screen is not known yet, and
 /// the least asked for one that is.
